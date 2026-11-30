@@ -50,6 +50,11 @@
 .PARAMETER ScopeConfirmed
   新建讨论时使用：确认已经和用户核对过“背景 / 目标 / 硬约束 / 资料与代码清单”。
   没有它（且没有 -SkipScopeConfirm）时拒绝新建（exit 17）。后续轮次不会再次要求。
+.PARAMETER NoThinking
+  开关型页面（免费版：只有「思考」开/关）默认把「思考」**打开**——讨论类提问需要推理。
+  这个参数显式关掉它（省时间、机械性问答）。菜单型页面（付费版有档位滑块）不受影响。
+.PARAMETER ConfirmIntensity
+  菜单型页面（付费版）的「即时」/「Pro」极端档需要确认；加此参数表示用户已确认继续。
 .PARAMETER SkipScopeConfirm
   跳过首轮契约确认（仅限一句话事实问答；架构/代码/研究类问题不要用）。
 .PARAMETER Background
@@ -126,6 +131,7 @@ param(
   [string]$BindChat = "", # 把"已存在的会话"挂到当前讨论：给标题关键字，或直接给 /c/<id>
   [int]$Limit = 30,       # -ListChats 显示多少条
   [switch]$ConfirmIntensity,  # 确认当前思考强度（即时/Pro 档会被拦下提醒，加此参数表示用户已确认继续）
+  [switch]$NoThinking,        # 开关型页面（免费版）默认把「思考」打开；此参数显式关闭（省时间/机械问答）
   [switch]$ScopeConfirmed,
   [switch]$SkipScopeConfirm,
   [string]$Background = "",
@@ -522,7 +528,7 @@ function Connect-ChatList {
   $script:Daemon = $Base
   $ds = Get-DaemonStatus -Base $Base -Attempts 6
   if (-not $ds) { Fail 3 (Get-DaemonDiag -Base $Base) }
-  Activate-EdgeWindow | Out-Null
+  # 不抢焦点：CDP 操作不需要窗口在前台（见 Activate-EdgeWindow 注释）
   if (-not (Get-ScanTab $script:ScanSession)) { Fail 5 "$Reason 需要 ChatGPT 页面，但会话浏览标签未就绪（登录墙/验证码/改版？）" }
   return $Base
 }
@@ -930,7 +936,8 @@ if (-not $daemonStatus.extension_connected) { Write-Warning "扩展未连接，�
 
 Assert-ChatGptNetwork
 
-Activate-EdgeWindow | Out-Null
+# 不抢焦点：整条链路走 CDP/HTTP，窗口在前台与否不影响执行。
+# 需要用户看窗口时（-PauseBeforeSend 粘贴图片）才在填字之后激活。
 
 # ============================ 2. 找到 / 建立会话页 ============================
 
@@ -1051,16 +1058,37 @@ if ($login -eq 'out' -and -not $convId) {
   Write-Warning "当前未登录：本轮走**匿名会话**（/uc/）——关掉标签即失效、不能跨天。要长期/跨天讨论请先在 Edge 登录 ChatGPT。"
 }
 
-# ==================== 3.6 思考强度提醒（极端档位需确认） ====================
-# 仅登录态才有强度控件（匿名会话跳过）。两代 UI：
-#   开关型（2026-11，免费版）：只有「思考」开/关，没有档位 —— 不拦。
-#   菜单型（2026-09，付费版）：档位滑块，其中「即时」对难问题效果差、「Pro」对简单问题浪费，
+# ==================== 3.6 思考强度：默认打开思考 + 极端档确认 ====================
+# 仅登录态才有强度控件（匿名会话跳过）。两种形态：
+#   开关型（免费版，只有「思考」开/关）：**默认拨到"开"**——讨论类提问需要推理，
+#     关掉思考的答案质量明显下降。要省时间/跑机械问答时用 -NoThinking 显式关闭。
+#   菜单型（付费版，档位滑块）：「即时」对难问题效果差、「Pro」对简单问题浪费，
 #     极端档默认拦下，由用户确认（-ConfirmIntensity）后才继续；
 #     同一 session 同一档位确认过一次就记住（state.intensityAck），不再重复提醒。
 $script:IntensityAcked = $null
+$script:ThinkingDefault = $null
 if ($login -eq 'in') {
   $curThinking = Get-CurrentThinkingName $Session
-  if ($curThinking -eq '即时' -or $curThinking -eq 'Pro') {
+
+  # 开关型：默认开
+  if ($curThinking -eq '开' -or $curThinking -eq '关') {
+    $wantOn = -not $NoThinking
+    if ($curThinking -ne $(if ($wantOn) { '开' } else { '关' })) {
+      $after = Set-ThinkingToggle -S $Session -On $wantOn
+      if (-not $after) {
+        Write-Warning "「思考」开关状态读取/切换失败（页面可能还在渲染）；本轮按页面当前状态继续"
+      } elseif ($after -ne $(if ($wantOn) { '开' } else { '关' })) {
+        Write-Warning "「思考」开关切换未生效（期望 $(if ($wantOn) { '开' } else { '关' })，实际 $after）；本轮按 $after 继续"
+      } else {
+        Write-Warning "思考强度: 已$(if ($wantOn) { '打开' } else { '关闭' })（开关型页面默认开；-NoThinking 可关闭）"
+        $script:ThinkingDefault = $after
+      }
+    } else {
+      Write-Warning "思考强度: $curThinking（已是目标状态）"
+      $script:ThinkingDefault = $curThinking
+    }
+  }
+  elseif ($curThinking -eq '即时' -or $curThinking -eq 'Pro') {
     $ack = if ($state -and $state.PSObject.Properties['intensityAck']) { $state.intensityAck } else { $null }
     if (-not $ConfirmIntensity -and $ack -ne $curThinking) {
       $why = if ($curThinking -eq '即时') { '「即时」档不做深思，难问题容易答浅' } else { '「Pro」档成本最高，简单问题用它浪费' }
@@ -1139,6 +1167,8 @@ if (-not $fill -or -not $fill.success) {
 if (-not $fill -or -not $fill.success) { Fail 7 "填入问题失败（对话框定位不到，可能是页面改版）" }
 
 if ($PauseBeforeSend -gt 0) {
+  # 这是**唯一**需要把浏览器提到前台的场景：用户要手动 Ctrl+V 粘贴图片。
+  Activate-EdgeWindow -Force | Out-Null
   Write-Warning "已填入问题。请在浏览器输入框 Ctrl+V 粘贴图片/附件；$PauseBeforeSend 秒后发送（不会重试）。"
   Start-Sleep -Seconds $PauseBeforeSend
 }
@@ -1156,7 +1186,7 @@ if (-not $sent) {
 }
 if (-not $sent) { Fail 8 "点发送按钮失败（按钮定位不到，可能是页面改版）。不要盲重试；检查页面后由 agent 决定。" }
 
-Activate-EdgeWindow | Out-Null
+# 发送后不抢焦点：捕获会话 URL 与轮询都走后端接口，与窗口状态无关。
 
 # 发送后立刻把真实会话 URL 钉下来（新建模式靠这一步才拿到锚点）
 if (-not $convId) {

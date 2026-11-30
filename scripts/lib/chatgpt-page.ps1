@@ -32,11 +32,20 @@ function Get-SessionChatGptTabs {
   return @()
 }
 function Activate-EdgeWindow {
-  # Edge 与 Edge Beta 进程名都是 msedge.exe（Beta 路径 ...\Edge Beta\...）。
+  # **默认不抢焦点**（2026-11-30 修正）。webbridge 走 CDP：evaluate / fill / click
+  # 都是页面内操作，**不需要**窗口在前台。原来每次调用都抢焦点，用户在别的窗口打字时
+  # 会被硬拉走——第一版用 AppActivate(进程名) 几乎不生效所以没暴露，换成 Win32 组合拳
+  # 后才真的会抢。现在只在明确需要时（-BringToFront）才激活。
+  #
+  # 需要激活的唯一真实场景：-PauseBeforeSend 让用户手动粘贴图片——那时窗口得看得见。
+  #
+  # Edge 与 Edge Beta 进程名都是 msedge.exe（Beta 路径 ...\Edge Beta\...），
   # 只按进程名 AppActivate 会激活错窗口，所以：
   #   ① 先看前台窗口是不是 Chromium 且标题含 ChatGPT/GPT（说明我们已经在前台）
   #   ② 再按 "标题含 ChatGPT/GPT" 找主窗口，用 Win32 前台锁绕过组合拳激活
   #   ③ 都不行才退回 AppActivate（不带标题匹配，只作为最后兜底）
+  param([switch]$Force)
+  if (-not $Force) { return $false }
   if (-not ("Win32CgptAct" -as [type])) {
     try {
       Add-Type @"
@@ -208,8 +217,8 @@ function Resolve-SendTarget {
 }
 function Get-CurrentThinkingName {
   # 从 composer 读当前思考强度（**不开菜单**，零副作用）。返回档位名或开关态：
-  #   菜单型（2026-09 付费版）：按钮文本形如 "5.6即时"（模型简写+档位名），返回 即时/中/高/极高/Pro。
-  #   开关型（2026-11 免费版）：只有一个「思考」按钮，状态在 aria-pressed，返回 "开"/"关"。
+  #   菜单型（付费版）：按钮文本形如 "5.6即时"（模型简写+档位名），返回 即时/中/高/极高/Pro。
+  #   开关型（免费版）：只有一个「思考」按钮，状态在 aria-pressed，返回 "开"/"关"。
   # 两代都没有（未登录/匿名会话）返回空串——调用方据此跳过强度检查。
   # 档位名按"先长后短"匹配，避免"高"误中"极高"。
   param([string]$S)
@@ -217,10 +226,10 @@ function Get-CurrentThinkingName {
 (()=>{
   const form=document.querySelector('form.group')||document.querySelector('form');
   if(!form) return '';
-  // 2026-11 开关型
+  // 开关型（免费版：只有 思考 开/关）
   const t=[...form.querySelectorAll('button')].find(b=>/^(思考|Thinking)$/i.test((b.textContent||'').trim()));
   if(t) return t.getAttribute('aria-pressed')==='true' ? '开' : '关';
-  // 2026-09 菜单型
+  // 菜单型（付费版：模型 + 档位滑块）
   const b=[...form.querySelectorAll('button[aria-haspopup="menu"]')].find(x=>x.getAttribute('data-testid')!=='composer-plus-btn');
   if(!b) return '';
   const txt=(b.textContent||'').trim();
@@ -230,4 +239,36 @@ function Get-CurrentThinkingName {
 '@
   try { $v = Eval-JS $js $S; if ($v) { return [string]$v } } catch {}
   return ''
+}
+
+function Set-ThinkingToggle {
+  # 开关型页面专用：把「思考」拨到 $On，返回切换后的真实状态（"开"/"关"）。
+  # 只点按钮本身（CDP 可信点击）；失败返回原状态，由调用方决定是否报错。
+  # 菜单型页面没有这个按钮 → 返回空串，调用方跳过。
+  param([string]$S, [bool]$On)
+  $js = @'
+(()=>{
+  const form=document.querySelector('form.group')||document.querySelector('form');
+  if(!form) return '';
+  const b=[...form.querySelectorAll('button')].find(x=>/^(思考|Thinking)$/i.test((x.textContent||'').trim()));
+  if(!b) return '';
+  const r=b.getBoundingClientRect();
+  return JSON.stringify({
+    on: b.getAttribute('aria-pressed')==='true',
+    x: Math.round(r.x+r.width/2), y: Math.round(r.y+r.height/2)
+  });
+})()
+'@
+  $st = $null
+  try { $v = Eval-JS $js $S; if ($v) { $st = ($v | ConvertFrom-Json) } } catch {}
+  if (-not $st) { return '' }
+  if ($st.on -eq $On) { return $(if ($st.on) { '开' } else { '关' }) }
+  foreach ($t in @('mousePressed', 'mouseReleased')) {
+    try { Invoke-WB "cdp" @{ method = 'Input.dispatchMouseEvent'; params = @{ type = $t; x = $st.x; y = $st.y; button = 'left'; clickCount = 1 } } $S | Out-Null } catch {}
+  }
+  Start-Sleep -Milliseconds 900
+  $after = $null
+  try { $v2 = Eval-JS $js $S; if ($v2) { $after = ($v2 | ConvertFrom-Json) } } catch {}
+  if (-not $after) { return '' }
+  return $(if ($after.on) { '开' } else { '关' })
 }

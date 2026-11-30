@@ -3,17 +3,20 @@
 .SYNOPSIS
   查看/调整 ChatGPT 网页版的思考强度（可选模型），只改设置、不发消息、不耗对话额度。
 .DESCRIPTION
-  这个页面两年内换过两代控件，脚本按**实际探测结果**走，不假设是哪一代：
+  同一个页面上，**账号套餐不同看到的控件不同**（不是页面改版）。脚本按**实际探测结果**走：
 
-  A. 开关型（2026-11 实测，免费版）——composer 里一个「思考 / Thinking」按钮，
-     状态在 `aria-pressed`（true=开）。没有模型选择器，模型由账号套餐决定。
-     后端可用模型可用 `/backend-api/models` 只读列出（-List 会一并显示）。
+  A. 开关型（免费账号）——composer 里一个「思考 / Thinking」按钮，状态在 `aria-pressed`
+     （true=开）。没有模型选择器，模型由套餐决定。后端可用模型可用 `/backend-api/models`
+     只读列出（-List 会一并显示）。
 
-  B. 菜单型（2026-09 实测，付费版）——composer 里「模型+思考强度」合并菜单：
+  B. 菜单型（付费账号）——composer 里「模型+思考强度」合并菜单：
      模型是 `role="menuitemradio"`，强度是 `role="slider"`（0=即时 1=中 2=高 3=极高 4=Pro）。
      该菜单是 Radix UI，合成 click 被拦，打开/选择必须走 CDP 可信事件。
 
-  未登录时两代控件都没有（匿名会话不能选模型/强度）。
+  未登录时两种都没有（匿名会话不能选模型/强度）。
+
+  注意：`ask-gpt.ps1` 在开关型页面上**默认把思考打开**（`-NoThinking` 关闭）；
+  本脚本是手动调整用的，不会自动改任何东西。
 .PARAMETER Thinking
   开关型：开/关（也接受 on/off/true/false/1/0）。
   菜单型：档位名（即时/中/高/极高/Pro）或数字 0-4。
@@ -137,7 +140,7 @@ function Ensure-LoggedInTab {
   if ($login -ne 'in') { Fail 5 "登录态探测失败（unknown）——页面可能没加载完" }
 }
 
-# 探测控件形态：'toggle'（2026-11 开关）/ 'picker'（2026-09 菜单）/ ''（都没有）
+# 探测控件形态：'toggle'（免费账号：思考 开/关）/ 'picker'（付费账号：模型+档位菜单）/ ''（都没有）
 function Get-IntelligenceKind {
   $js = @'
 (()=>{
@@ -174,7 +177,7 @@ function Get-ToggleState {
   return $null
 }
 
-# 菜单型：打开菜单后的按钮坐标
+# 菜单型（付费账号）：打开菜单后的按钮坐标
 function Get-PickerBtnPoint {
   $js = @'
 (()=>{
@@ -256,7 +259,7 @@ Ensure-LoggedInTab
 $kind = Get-IntelligenceKind
 if (-not $kind) { Fail 5 "composer 里既没有「思考」开关，也没有模型/强度菜单——页面结构可能变了，或页面没加载完" }
 
-# ============ 开关型（2026-11） ============
+# ============ 开关型（免费账号：只有 思考 开/关） ============
 if ($kind -eq 'toggle') {
   $st = Get-ToggleState
   if (-not $st) { Fail 5 "找到「思考」按钮但读不到状态（页面可能还在渲染）" }
@@ -324,7 +327,7 @@ if ($kind -eq 'toggle') {
   exit 0
 }
 
-# ============ 菜单型（2026-09 付费版） ============
+# ============ 菜单型（付费账号：模型 + 强度档位） ============
 $pt = Get-PickerBtnPoint
 if (-not $pt) { Fail 5 "找到菜单按钮但读不到坐标（页面可能还在渲染）" }
 CDP-Click $pt.x $pt.y
