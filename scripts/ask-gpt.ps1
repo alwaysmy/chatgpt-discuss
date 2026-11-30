@@ -42,18 +42,48 @@
   webbridge daemon 地址。留空 = 自动探测（daemon.addr → 默认 http://127.0.0.1:10086）。
 .PARAMETER ListChats
   只读：列出 ChatGPT 账号里的会话（标题 / 会话 id / 更新时间 / 本地锚定情况）。不提问、不改文档。
-.PARAMETER Attach
+.PARAMETER BindChat
   把"已存在的会话"挂到当前讨论：给标题关键字（模糊匹配）或直接给 /c/<id>。
   配合 -Session/-DocPath 使用；不带 -Question 时只做绑定不发问。
 .PARAMETER Limit
-  -ListChats 显示多少条，默认 30。-Attach 按标题匹配时固定扫前 100 条。
+  -ListChats 显示多少条，默认 30。-BindChat 按标题匹配时固定扫前 100 条。
+.PARAMETER ScopeConfirmed
+  新建讨论时使用：确认已经和用户核对过“背景 / 目标 / 硬约束 / 资料与代码清单”。
+  没有它（且没有 -SkipScopeConfirm）时拒绝新建（exit 17）。后续轮次不会再次要求。
+.PARAMETER SkipScopeConfirm
+  跳过首轮契约确认（仅限一句话事实问答；架构/代码/研究类问题不要用）。
+.PARAMETER Background
+  结构化提问的「背景」段：系统/目标/约束/已尝试方案/要做的决策。
+.PARAMETER Context
+  结构化提问的「相关资料 / 代码」段正文（小片段直接传；大段请用 -ContextFile）。
+.PARAMETER ContextFile
+  结构化提问的资料文件（可多个）；按文件类型加代码围栏，内容完整读入。
+.PARAMETER Expect
+  结构化提问的「期望的回答」段。留空时使用默认要求（结论→理由→取舍风险→落地步骤）。
+.PARAMETER MaxContextChars
+  结构化提问总长度上限，默认 120000 字符。超过则 exit 13。
+.PARAMETER DryRun
+  只组装并打印最终提问全文，不碰浏览器、不写文档、不耗额度。
+.PARAMETER PauseBeforeSend
+  填入问题后、发送前的等待秒数，默认 0。用于手动粘贴图片/附件：脚本填好文字后留出窗口，
+  你在浏览器里 Ctrl+V 粘贴；到时自动发送。脚本不自动上传图片，也不会重试。
+.PARAMETER Progress
+  后台运行时向 stderr 输出心跳（stdout 仍只有回答全文）；同时写 state\<session>.progress.json 供 -Status 查看。
+.PARAMETER ProgressSec
+  心跳间隔秒数，默认 20。
+.PARAMETER CheckNet
+  只做网络可达性预检（直连 / 系统代理访问 https://chatgpt.com/）。通过 exit 0，失败 exit 16。不碰浏览器。
+.PARAMETER SkipNetworkCheck
+  跳过每轮网络预检（已知网络正常时用）。
+.PARAMETER ClearPending
+  清除"上次新建会话未确认"的 pending 标记（配合 -Session；不带 -Question 时只清理并退出）。
 .EXITCODES
    0  成功
    3  webbridge daemon 不可用
    5  ChatGPT 页面未就绪（登录墙/验证码/改版）
    6  有锚点却既拿不到标签、也开不出标签
    7  填入问题失败
-   8  发送失败
+   8  发送失败（发送后未核实到新提问）
    9  生成超时且无可用回答
   10  拒绝新建：该 session 已有讨论线程（要开新线程请加 -ForceNew）
   11  发送前校验失败：当前页面不是锚定会话
@@ -61,10 +91,19 @@
   13  参数/文档冲突
   14  登录态与会话种类不匹配（锚定的是登录会话 /c/，但当前未登录，打不开）
   15  思考强度处于极端档（即时/Pro）且未确认——难问题用即时效果差、简单问题用 Pro 浪费
+  16  网络预检失败（直连与系统代理都无法访问 chatgpt.com）
+  17  新建讨论未确认首轮契约（确认后加 -ScopeConfirmed，或一句话问答加 -SkipScopeConfirm）
+  18  上次新建会话未确认（有 pending 标记）；先检查浏览器，再 -ClearPending 或 -ForceNew
 .EXAMPLE
-  pwsh -File ask-gpt.ps1 -Question "请介绍Modbus" -Session modbus-101 -New -Title "Modbus 入门"
+  pwsh -File ask-gpt.ps1 -Question "请介绍Modbus" -Session modbus-101 -New -ScopeConfirmed -Title "Modbus 入门"
 .EXAMPLE
   pwsh -File ask-gpt.ps1 -Question "那 CRC 呢？" -Session modbus-101
+.EXAMPLE
+  pwsh -File ask-gpt.ps1 -Question "1+1 等于几？" -Session quick-q -New -SkipScopeConfirm
+.EXAMPLE
+  pwsh -File ask-gpt.ps1 -Session arch -Question "DMA 还是中断？" -Background "边缘采集节点" -ContextFile .\adc.c -Expect "结论先行，表格对比" -DryRun
+.EXAMPLE
+  pwsh -File ask-gpt.ps1 -CheckNet
 .EXAMPLE
   pwsh -File ask-gpt.ps1 -Status
 #>
@@ -84,14 +123,31 @@ param(
   [int]$MaxRecover = 2,
   [string]$Daemon = "",   # 留空 = 自动探测（daemon.addr → 默认 10086）
   [switch]$ListChats,     # 只读：列出 ChatGPT 账号里的会话（标题 / id / 更新时间 / 本地锚定情况）
-  [string]$Attach = "",   # 把"已存在的会话"挂到当前讨论：给标题关键字，或直接给 /c/<id>
+  [string]$BindChat = "", # 把"已存在的会话"挂到当前讨论：给标题关键字，或直接给 /c/<id>
   [int]$Limit = 30,       # -ListChats 显示多少条
-  [switch]$ConfirmIntensity   # 确认当前思考强度（即时/Pro 档会被拦下提醒，加此参数表示用户已确认继续）
+  [switch]$ConfirmIntensity,  # 确认当前思考强度（即时/Pro 档会被拦下提醒，加此参数表示用户已确认继续）
+  [switch]$ScopeConfirmed,
+  [switch]$SkipScopeConfirm,
+  [string]$Background = "",
+  [string]$Context = "",
+  [string[]]$ContextFile = @(),
+  [string]$Expect = "",
+  [int]$MaxContextChars = 120000,
+  [switch]$DryRun,
+  [int]$PauseBeforeSend = 0,
+  [switch]$Progress,
+  [int]$ProgressSec = 20,
+  [switch]$CheckNet,
+  [switch]$SkipNetworkCheck,
+  [switch]$ClearPending
 )
 
 $ErrorActionPreference = "Stop"
 # 原生命令(curl.exe)的 stderr/退出码不要升级成终止异常，否则一次瞬时抖动就会把整轮打死
 $PSNativeCommandUseErrorActionPreference = $false
+# 原生 curl 输出按 UTF-8 解码（否则中文 Windows 上页面文本会变乱码，甚至破坏 JSON）
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $CHAT_HOME  = "https://chatgpt.com/"
 $SKILL_DIR  = Split-Path $PSScriptRoot -Parent
 $STATE_DIR  = if ($env:CHATGPT_DISCUSS_STATE) { $env:CHATGPT_DISCUSS_STATE } else { Join-Path $env:LOCALAPPDATA "chatgpt-discuss\state" }
@@ -124,6 +180,122 @@ function Fail {
 
 # （会话锚点函数 Get-ConvKind / Set-ConvKindFromUrl / New-ConvUrl / Get-ConvId / Get-CanonicalConvUrl
 #   及 $script:ConvKind 已抽取到 scripts\lib\chatgpt-anchor.ps1，由顶部 dot-source 引入）
+
+# ============================ 网络预检 / 进度 / 待确认标记 ============================
+
+function Test-ChatGptNetwork {
+  # ChatGPT 不强制 TUN：先试直连，再试系统代理，任一能拿到 2xx 即可。
+  $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
+  $proxy = $null
+  try {
+    $ie = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction Stop
+    if ($ie.ProxyEnable -eq 1 -and $ie.ProxyServer) { $proxy = [string]$ie.ProxyServer }
+  } catch {}
+
+  $attempts = @()
+  $attempts += @{ name = '直连'; args = @('--noproxy', '*') }
+  if ($proxy) { $attempts += @{ name = "代理 $proxy"; args = @('--proxy', "http://$proxy") } }
+
+  $failures = @()
+  foreach ($a in $attempts) {
+    $tmp = Join-Path $env:TEMP ("cc-net-" + [guid]::NewGuid().ToString("N") + ".html")
+    try {
+      $curlArgs = @('-s', '-L', '-m', '20', '-A', $ua, '-o', $tmp, '-w', '%{http_code}') + $a.args + @('https://chatgpt.com/')
+      $code = & curl.exe @curlArgs 2>$null
+      $curlExit = $LASTEXITCODE
+      $body = if (Test-Path $tmp) { [IO.File]::ReadAllText($tmp, [Text.Encoding]::UTF8) } else { '' }
+      if ($curlExit -ne 0) { $failures += "$($a.name): curl exit $curlExit"; continue }
+      if ($code -notmatch '^2\d\d$') { $failures += "$($a.name): HTTP $code"; continue }
+      if ($body -notmatch 'ChatGPT|chatgpt') { $failures += "$($a.name): 返回页不是 ChatGPT"; continue }
+      return @{ ok = $true; reason = "$($a.name) HTTP $code" }
+    } finally {
+      Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+  }
+  return @{ ok = $false; reason = ($failures -join '；') }
+}
+function Assert-ChatGptNetwork {
+  if ($SkipNetworkCheck) {
+    Write-Warning "已跳过网络预检（-SkipNetworkCheck）"
+    return
+  }
+  $r = Test-ChatGptNetwork
+  if (-not $r.ok) {
+    Fail 16 ("网络预检失败: " + $r.reason + "。请确认代理/网络能访问 https://chatgpt.com/；临时跳过用 -SkipNetworkCheck。")
+  }
+  Write-Warning ("网络预检通过: " + $r.reason)
+}
+
+$script:ProgressPath = $null
+$script:ProgressSession = $null
+function Write-RoundProgress {
+  param(
+    [string]$Phase,
+    [int]$ElapsedSec = 0,
+    [int]$AnswerChars = 0,
+    [int]$Polls = 0,
+    [string]$ErrorText = ""
+  )
+  if (-not $script:ProgressPath) { return }
+  $obj = @{
+    session = $script:ProgressSession; phase = $Phase; elapsedSec = $ElapsedSec
+    answerChars = $AnswerChars; polls = $Polls; pid = $PID
+    error = $ErrorText; updated = (Get-Date).ToString("s")
+  }
+  try { Write-Utf8 $script:ProgressPath ($obj | ConvertTo-Json -Compress) } catch {}
+}
+
+# ============================ 结构化提问 ============================
+
+function Build-QuestionText {
+  # 结构化提问：背景 / 相关资料（完整片段） / 问题 / 期望的回答。
+  param(
+    [string]$Q,
+    [string]$Bg,
+    [string]$Ctx,
+    [string[]]$CtxFiles,
+    [string]$ExpectText,
+    [int]$MaxChars
+  )
+  $parts = New-Object System.Collections.Generic.List[string]
+  if ($Bg) { $parts.Add("## 背景`r`n$Bg") }
+
+  $blocks = New-Object System.Collections.Generic.List[string]
+  if ($Ctx) { $blocks.Add("### 片段`r`n$Ctx") }
+  $langMap = @{
+    'ps1' = 'powershell'; 'psm1' = 'powershell'; 'cs' = 'csharp'; 'py' = 'python'
+    'js' = 'javascript'; 'ts' = 'typescript'; 'c' = 'c'; 'h' = 'c'; 'cpp' = 'cpp'; 'hpp' = 'cpp'
+    'v' = 'verilog'; 'sv' = 'systemverilog'; 'svh' = 'systemverilog'
+    'json' = 'json'; 'xml' = 'xml'; 'yaml' = 'yaml'; 'yml' = 'yaml'; 'md' = 'markdown'
+    'txt' = 'text'; 'sh' = 'bash'; 'bat' = 'batch'; 'cmd' = 'batch'; 'sql' = 'sql'
+  }
+  foreach ($f in @($CtxFiles)) {
+    if (-not $f) { continue }
+    $full = [IO.Path]::GetFullPath($f)
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { Fail 13 "ContextFile 不存在: $f" }
+    $content = [IO.File]::ReadAllText($full, [Text.Encoding]::UTF8)
+    $ext = [IO.Path]::GetExtension($full).TrimStart('.').ToLower()
+    $lang = if ($langMap.ContainsKey($ext)) { $langMap[$ext] } else { $ext }
+    # 围栏长度必须大于内容里最长的反引号串（否则 .md 里的 ``` 会提前闭合外框）
+    $maxTicks = 3
+    foreach ($tm in [regex]::Matches($content, '`+')) { if ($tm.Length -ge $maxTicks) { $maxTicks = $tm.Length + 1 } }
+    $fence = [string]::new([char]96, $maxTicks)
+    $blocks.Add("### 文件: $full`r`n$($fence)$($lang)`r`n$content`r`n$($fence)")
+  }
+  if ($blocks.Count -gt 0) { $parts.Add("## 相关资料 / 代码`r`n" + ($blocks -join "`r`n`r`n")) }
+
+  $parts.Add("## 问题`r`n$Q")
+  if (-not $ExpectText) {
+    $ExpectText = "请按架构与知识方案来回答：先给结论；再给关键理由、取舍与风险；最后给可落地步骤。需要比较时用表格。不要展开与本问题无关的实现细节。"
+  }
+  $parts.Add("## 期望的回答`r`n$ExpectText")
+
+  $text = ($parts -join "`r`n`r`n")
+  if ($MaxChars -gt 0 -and $text.Length -gt $MaxChars) {
+    Fail 13 ("结构化提问总长度 {0} 超过 -MaxContextChars {1}。请精简资料或显式调大上限。" -f $text.Length, $MaxChars)
+  }
+  return $text
+}
 
 # ============================ 状态（SSOT） ============================
 
@@ -305,7 +477,7 @@ function Close-StrayTabs {
   return $n
 }
 
-# ============================ 服务器端会话列表（-ListChats / -Attach 共用） ============================
+# ============================ 服务器端会话列表（-ListChats / -BindChat 共用） ============================
 
 # （Get-ChatListJs 已抽到 scripts\lib\chatgpt-api.ps1）
 
@@ -361,67 +533,142 @@ if ($ListChats) {
   Connect-ChatList -Base $Daemon -Reason "-ListChats" | Out-Null
   $chats = Get-ServerChats -S $script:ScanSession -Limit $Limit
   # 账号会话列表需要登录态；未登录时匿名会话（/uc/）也不在这个列表里，
-  # 所以 -ListChats 与按标题 -Attach 在未登录下没有意义——给可行动的提示，而不是裸错误码。
+  # 所以 -ListChats 与按标题 -BindChat 在未登录下没有意义——给可行动的提示，而不是裸错误码。
   if (-not $chats) { Fail 9 "取会话列表失败（返回为空）——账号会话列表需要登录态；未登录时匿名会话不在其中" }
-  if ($chats.error) { Fail 5 ("取会话列表失败: " + $chats.error + "——该列表需要登录态；未登录时匿名会话不在其中。可直接用 -Attach <完整 /uc/ 链接> 接管开着的匿名标签") }
+  if ($chats.error) { Fail 5 ("取会话列表失败: " + $chats.error + "——该列表需要登录态；未登录时匿名会话不在其中。可直接用 -BindChat <完整 /uc/ 链接> 接管开着的匿名标签") }
   $tot = if ($null -ne $chats.total) { $chats.total } else { "?" }
   Write-Output ("ChatGPT 账号内共 $tot 条会话，按更新时间倒序显示前 $($chats.count) 条：")
   Write-Output ""
   Format-ChatsTable -Items $chats.items -Map (Get-LocalAnchorMap)
   Write-Output ""
-  Write-Output "想接管其中某条：ask-gpt.ps1 -Attach <标题关键字 或 会话id> -Session <你的讨论slug>"
+  Write-Output "想接管其中某条：ask-gpt.ps1 -BindChat <标题关键字 或 会话id> -Session <你的讨论slug>"
   exit 0
 }
 
-# ============================ -Attach（把已有会话挂到当前讨论） ============================
+# ============================ -BindChat（把已有会话挂到当前讨论） ============================
 
-if ($Attach) {
-  Connect-ChatList -Base $Daemon -Reason "-Attach" | Out-Null
-  $aid = Get-ConvId $Attach
-  if (-not $aid -and $Attach -match '^[0-9a-zA-Z][0-9a-zA-Z\-]{15,}$') { $aid = $Attach }   # 允许直接给裸 id
+if ($BindChat) {
+  Connect-ChatList -Base $Daemon -Reason "-BindChat" | Out-Null
+  $aid = Get-ConvId $BindChat
+  if (-not $aid -and $BindChat -match '^[0-9a-zA-Z][0-9a-zA-Z\-]{15,}$') { $aid = $BindChat }   # 允许直接给裸 id
   if ($aid) {
-    Write-Warning "Attach: 直接使用给出的会话 id $aid"
+    Write-Warning "BindChat: 直接使用给出的会话 id $aid"
   } else {
     $chats = Get-ServerChats -S $script:ScanSession -Limit 100
     if (-not $chats -or $chats.error) { Fail 9 "取会话列表失败，无法按标题匹配" }
-    $hits = @($chats.items | Where-Object { $_.title -and $_.title -like "*$Attach*" })
-    if ($hits.Count -eq 0) { Fail 13 "没有标题包含 '$Attach' 的会话。先跑 -ListChats 看列表，或直接用 /c/<id>" }
+    $hits = @($chats.items | Where-Object { $_.title -and $_.title -like "*$BindChat*" })
+    if ($hits.Count -eq 0) { Fail 13 "没有标题包含 '$BindChat' 的会话。先跑 -ListChats 看列表，或直接用 /c/<id>" }
     if ($hits.Count -gt 1) {
-      Write-Output "标题 '$Attach' 匹配到 $($hits.Count) 条，请给更精确的关键字或直接给 /c/<id>："
+      Write-Output "标题 '$BindChat' 匹配到 $($hits.Count) 条，请给更精确的关键字或直接给 /c/<id>："
       Write-Output ""
       Format-ChatsTable -Items $hits -Map (Get-LocalAnchorMap)
-      Fail 13 "Attach 目标不唯一"
+      Fail 13 "BindChat 目标不唯一"
     }
     $aid = $hits[0].id
-    Write-Warning "Attach: '$Attach' → $($hits[0].title)  [$aid]"
+    Write-Warning "BindChat: '$BindChat' → $($hits[0].title)  [$aid]"
   }
   # 直接给 URL 时保留其路径种类（/uc/ 匿名会话不能被改写成 /c/）；
   # 裸 id 与标题匹配只可能来自登录会话（匿名会话不在账号列表里），故默认 /c/。
-  $ConvUrl = if ($Attach -match 'chatgpt\.com/(?:c|uc)/') { (Get-CanonicalConvUrl $Attach) } else { "https://chatgpt.com/c/$aid" }   # 交给下面的锚点解析（优先级最高）
+  $ConvUrl = if ($BindChat -match 'chatgpt\.com/(?:c|uc)/') { (Get-CanonicalConvUrl $BindChat) } else { "https://chatgpt.com/c/$aid" }   # 交给下面的锚点解析（优先级最高）
 }
 
 # ============================ -Status（只读） ============================
 
 if ($Status) {
-  $all = Get-AllStates | Where-Object { $_ -and $_.session }
-  if (-not $all) {
-    Write-Output "（还没有任何已记录的讨论）"
-    Write-Output "state 目录: $STATE_DIR"
-    exit 0
-  }
+  $all = @(Get-AllStates | Where-Object { $_ -and $_.session })
   Write-Output ("state 目录: " + $STATE_DIR)
   Write-Output ""
-  Write-Output ("{0,-22} {1,6}  {2,-19}  {3}" -f "session", "rounds", "updatedAt", "conv / doc")
-  foreach ($s in ($all | Sort-Object updatedAt -Descending)) {
-    Write-Output ("{0,-22} {1,6}  {2,-19}  {3}" -f $s.session, $s.rounds, $s.updatedAt, $s.convUrl)
-    if ($s.docPath) { Write-Output ("{0,-22} {1,6}  {2,-19}  {3}" -f "", "", "", $s.docPath) }
+  if ($all.Count -eq 0) {
+    Write-Output "（还没有已完成的讨论）"
+  } else {
+    Write-Output ("{0,-22} {1,6}  {2,-19}  {3}" -f "session", "rounds", "updatedAt", "conv / doc")
+    foreach ($s in ($all | Sort-Object updatedAt -Descending)) {
+      Write-Output ("{0,-22} {1,6}  {2,-19}  {3}" -f $s.session, $s.rounds, $s.updatedAt, $s.convUrl)
+      if ($s.docPath) { Write-Output ("{0,-22} {1,6}  {2,-19}  {3}" -f "", "", "", $s.docPath) }
+      Write-Output ("{0,-22} {1,6}  {2,-19}  scope={3}" -f "", "", "", $(if ($s.scopeConfirmedAt -eq 'skipped') { 'skip' } elseif ($s.scopeConfirmedAt) { 'ok' } else { '-' }))
+      # 正在后台跑的一轮：显示进度（心跳文件由 -Progress / 正常流程写入）
+      $pf = Join-Path $STATE_DIR "$($s.session).progress.json"
+      if (Test-Path $pf) {
+        $pr = $null
+        try { $pr = (Read-Text $pf) | ConvertFrom-Json } catch {}
+        if ($pr -and $pr.phase) {
+          $ageMin = 999
+          try { $ageMin = ((Get-Date) - [datetime]$pr.updated).TotalMinutes } catch {}
+          if ($pr.phase -in @('opening', 'sending', 'waiting') -and $ageMin -lt 30) {
+            $el = if ($null -ne $pr.elapsedSec) { [int]$pr.elapsedSec } else { 0 }
+            Write-Output ("{0,-22} {1,6}  {2,-19}  LIVE {3} 已等 {4:m\:ss} | 回答 {5} 字符 | polls={6}" -f "", "", "", $pr.phase, [TimeSpan]::FromSeconds($el), $pr.answerChars, $pr.polls)
+          } elseif ($pr.phase -eq 'error' -and $ageMin -lt 10) {
+            Write-Output ("{0,-22} {1,6}  {2,-19}  LAST ERROR: {3}" -f "", "", "", $pr.error)
+          }
+        }
+      }
+      # 上次“新建会话”未确认
+      $pp = Join-Path $STATE_DIR "$($s.session).pending.json"
+      if (Test-Path $pp) {
+        $pd = $null
+        try { $pd = (Read-Text $pp) | ConvertFrom-Json } catch {}
+        $started = if ($pd -and $pd.startedAt) { [string]$pd.startedAt } else { '?' }
+        Write-Output ("{0,-22} {1,6}  {2,-19}  PENDING 上次新建未确认 started={3}" -f "", "", "", $started)
+      }
+    }
+  }
+  # 新会话第一次尝试：state 还没有，但 pending/progress 已存在
+  $knownSessions = @($all | ForEach-Object { [string]$_.session })
+  foreach ($pf in (Get-ChildItem $STATE_DIR -Filter "*.pending.json" -File -ErrorAction SilentlyContinue)) {
+    $pd = $null
+    try { $pd = (Read-Text $pf.FullName) | ConvertFrom-Json } catch {}
+    if (-not $pd -or -not $pd.session) { continue }
+    if ($knownSessions -contains [string]$pd.session) { continue }
+    $started = if ($pd.startedAt) { [string]$pd.startedAt } else { '?' }
+    Write-Output ("{0,-22} {1,6}  {2,-19}  PENDING 上次新建未确认 started={3}" -f $pd.session, 0, "-", $started)
+  }
+  foreach ($pf in (Get-ChildItem $STATE_DIR -Filter "*.progress.json" -File -ErrorAction SilentlyContinue)) {
+    $pr = $null
+    try { $pr = (Read-Text $pf.FullName) | ConvertFrom-Json } catch {}
+    if (-not $pr -or -not $pr.session) { continue }
+    if ($knownSessions -contains [string]$pr.session) { continue }
+    $ageMin = 999
+    try { $ageMin = ((Get-Date) - [datetime]$pr.updated).TotalMinutes } catch {}
+    $el = if ($null -ne $pr.elapsedSec) { [int]$pr.elapsedSec } else { 0 }
+    if ($pr.phase -in @('opening', 'sending', 'waiting') -and $ageMin -lt 30) {
+      Write-Output ("{0,-22} {1,6}  {2,-19}  LIVE {3} 已等 {4:m\:ss} | 回答 {5} 字符 | polls={6}" -f $pr.session, 0, "-", $pr.phase, [TimeSpan]::FromSeconds($el), $pr.answerChars, $pr.polls)
+    } elseif ($pr.phase -eq 'error' -and $ageMin -lt 10) {
+      Write-Output ("{0,-22} {1,6}  {2,-19}  LAST ERROR: {3}" -f $pr.session, 0, "-", $pr.error)
+    }
+  }
+  exit 0
+}
+
+# ============================ -CheckNet（只读：网络可达性） ============================
+
+if ($CheckNet) {
+  $r = Test-ChatGptNetwork
+  if ($r.ok) {
+    Write-Output ("OK: " + $r.reason)
+    exit 0
+  }
+  Write-Output ("FAIL: " + $r.reason)
+  Write-Output "请确认代理/网络能访问 https://chatgpt.com/（ChatGPT 不要求 TUN，直连或系统代理任一可用即可）。"
+  exit 16
+}
+
+# ============================ -ClearPending（只清理待确认标记） ============================
+
+if ($ClearPending -and -not $Question) {
+  if (-not $Session) { Fail 13 "-ClearPending 需要 -Session（要清理哪个讨论的 pending）" }
+  $pp = Join-Path $STATE_DIR "$Session.pending.json"
+  if (Test-Path $pp) {
+    Remove-Item $pp -Force -ErrorAction SilentlyContinue
+    Write-Output ("cleared: " + $pp)
+  } else {
+    Write-Output ("no pending: " + $pp)
   }
   exit 0
 }
 
 # ============================ 0. 解析 session / 文档 / 锚点 ============================
 
-if (-not $Question -and -not $CloseExtras -and -not $Attach) { Fail 13 "-Question 必填（或改用 -Status / -ListChats / -Attach / -CloseExtras）" }
+if (-not $Question -and -not $CloseExtras -and -not $BindChat) { Fail 13 "-Question 必填（或改用 -Status / -ListChats / -BindChat / -CloseExtras）" }
 
 function Get-SlugFromDoc {
   param([string]$P)
@@ -574,9 +821,9 @@ if ($creating) {
   }
 }
 
-# -Attach 且没给问题 = 纯绑定：写 state + 文档标记，不发问
-if ($Attach -and -not $Question) {
-  if (-not $anchor) { Fail 13 "-Attach 已解析但没拿到有效锚点" }
+# -BindChat 且没给问题 = 纯绑定：写 state + 文档标记，不发问
+if ($BindChat -and -not $Question) {
+  if (-not $anchor) { Fail 13 "-BindChat 已解析但没拿到有效锚点" }
   $hist = @(); if ($state -and $state.convHistory) { $hist = @($state.convHistory) }
   # 改指到别的对话时，旧锚点归档（别静默丢）
   if ($state -and $state.convUrl) {
@@ -588,6 +835,7 @@ if ($Attach -and -not $Question) {
     session = $Session; convUrl = $anchor; convHistory = $hist; docPath = $DocPath
     title = $Title; groupTitle = $GroupTitle; rounds = $rd
     intensityAck = $(if ($state -and $state.intensityAck) { $state.intensityAck } else { $null })
+    scopeConfirmedAt = $(if ($ScopeConfirmed) { (Get-Date).ToString("s") } elseif ($state -and $state.scopeConfirmedAt) { [string]$state.scopeConfirmedAt } else { $null })
     createdAt = $(if ($state -and $state.createdAt) { $state.createdAt } else { (Get-Date).ToString("s") })
     updatedAt = (Get-Date).ToString("s")
   })
@@ -603,10 +851,64 @@ Write-Warning "session=$Session | 文档=$DocPath"
 Write-Warning "分组=$GroupTitle | 标题=$Title"
 Write-Warning ("模式=" + $(if ($creating) { "新建会话线程" } else { "续聊（锚点来自$anchorSrc）" }) + $(if ($anchor) { " | $anchor" } else { "" }))
 
+# ---- 结构化提问组装（-Background / -Context / -ContextFile / -Expect） ----
+$QuestionText = $Question
+if ($Question -and ($Background -or $Context -or @($ContextFile).Count -gt 0 -or $Expect)) {
+  $QuestionText = Build-QuestionText -Q $Question -Bg $Background -Ctx $Context -CtxFiles $ContextFile -ExpectText $Expect -MaxChars $MaxContextChars
+}
+if ($DryRun) {
+  # 只打印最终提问全文：发问前核对上下文，不碰浏览器、不写文档、不耗额度
+  Write-Output $QuestionText
+  exit 0
+}
+
+# ---- 首轮讨论契约确认（只在新讨论、且确实要发问时要求一次） ----
+if ($creating -and $Question -and -not $ScopeConfirmed -and -not $SkipScopeConfirm) {
+  Fail 17 @"
+新建讨论前，先和用户确认一次“讨论契约”（只在首轮确认，后续不再问）：
+  1. 背景：系统/项目、目标、硬约束（平台/版本/延迟/成本/合规）
+  2. 目标：这次要做的决策或产出
+  3. 资料与代码清单：哪些文件/模块/函数；Verilog 要列模块层次、端口、时钟/复位、连线关系
+  4. 期望输出：方案/对比/代码骨架/评审；明确不要什么
+
+确认后加 -ScopeConfirmed 重跑同一条命令。
+一句话事实问答可加 -SkipScopeConfirm；后续轮次本来就不会再要求。
+"@
+}
+
 # ============================ 1. 加锁 + 健康检查 ============================
 
 if (-not (Acquire-Lock $Session)) {
   Fail 12 "session '$Session' 已有另一个 ask-gpt 进程在运行（锁文件未过期）。等它跑完再试——不要并发/不要用 -New 绕开。"
+}
+
+$script:ProgressPath = Join-Path $STATE_DIR "$Session.progress.json"
+$script:ProgressSession = $Session
+$pendingPath = Join-Path $STATE_DIR "$Session.pending.json"
+Write-RoundProgress -Phase "opening"
+
+# ---- 新建会话的 pending 闸门（防止失败后重跑又开一条新会话） ----
+# 放在碰浏览器之前：它只是文件判断，不依赖 daemon。否则 daemon 不通时
+# -ClearPending 也跑不到，"清理标记"这个动作被自己的前置检查挡住。
+if ($creating -and $Question) {
+  if ($ClearPending) {
+    Remove-Item $pendingPath -Force -ErrorAction SilentlyContinue
+    Write-Warning "已清除 pending: $pendingPath"
+  }
+  if ((Test-Path $pendingPath) -and -not $ForceNew) {
+    Fail 18 @"
+上一次“新建会话”没有确认完成（pending: $pendingPath）。
+脚本不会自动再建一个新会话；请 agent 先检查浏览器里是否已经有本次问题/回答：
+  - 已发出 / 已回答：把结果收回来（必要时用 -BindChat / -ConvUrl 或手工整理文档），再清理 pending。
+  - 未发出：确认后由 agent 决定是否加 -ClearPending 再跑一轮。
+  - 确实要放弃旧线程：加 -ForceNew（会归档旧锚点并覆盖 pending）。
+  - 只看标记：-Status（PENDING 行）。
+"@
+  }
+  Write-Utf8 $pendingPath (@{
+    session = $Session; phase = 'creating'; startedAt = (Get-Date).ToString("s")
+    docPath = $DocPath; title = $Title; pid = $PID
+  } | ConvertTo-Json -Compress)
 }
 
 if (-not $Daemon) {
@@ -625,6 +927,8 @@ if (-not $daemonStatus) {
   if (-not $daemonStatus) { Fail 3 (Get-DaemonDiag -Base $Daemon) }
 }
 if (-not $daemonStatus.extension_connected) { Write-Warning "扩展未连接，仍尝试执行" }
+
+Assert-ChatGptNetwork
 
 Activate-EdgeWindow | Out-Null
 
@@ -748,9 +1052,11 @@ if ($login -eq 'out' -and -not $convId) {
 }
 
 # ==================== 3.6 思考强度提醒（极端档位需确认） ====================
-# 仅登录态有强度选择器（匿名会话跳过）。「即时」对难问题效果不好、「Pro」对简单问题浪费，
-# 所以极端档位默认拦下，由用户确认（-ConfirmIntensity）后才继续；
-# 同一 session 同一档位确认过一次就记住（state.intensityAck），不再重复提醒。
+# 仅登录态才有强度控件（匿名会话跳过）。两代 UI：
+#   开关型（2026-11，免费版）：只有「思考」开/关，没有档位 —— 不拦。
+#   菜单型（2026-09，付费版）：档位滑块，其中「即时」对难问题效果差、「Pro」对简单问题浪费，
+#     极端档默认拦下，由用户确认（-ConfirmIntensity）后才继续；
+#     同一 session 同一档位确认过一次就记住（state.intensityAck），不再重复提醒。
 $script:IntensityAcked = $null
 if ($login -eq 'in') {
   $curThinking = Get-CurrentThinkingName $Session
@@ -790,7 +1096,7 @@ if ($convId) {
     if ($bi -lt 2) { Start-Sleep -Seconds 10 }
   }
   if (-not $bl) {
-    Fail 16 "无法读取会话基线（后端限流 429 / 标签异常）。为避免把上一轮的回答误记为本轮结果，本次**未发送**；稍后重跑同一命令即可。"
+    Fail 16 "无法读取会话基线（后端限流 429 / 标签异常）。为避免把上一轮的回答误记为本轮结果，本次**未发送**；不要自动重发，由 agent 检查后决定下一步。"
   }
   $baseN = [int]$bl.n
   $baseText = [string]$bl.text
@@ -820,17 +1126,22 @@ try { $t0 = Get-LastAnswerText $Session; if ($t0) { $a0text = [string]$t0 } } ca
 $compSel = '[data-cc-composer="1"]'
 $fill = $null
 if (Resolve-ComposerTarget $Session) {
-  try { $fill = Invoke-WB "fill" @{ selector = $compSel; value = $Question } $Session } catch {}
+  try { $fill = Invoke-WB "fill" @{ selector = $compSel; value = $QuestionText } $Session } catch {}
 }
 if (-not $fill -or -not $fill.success) {
   # 首填失败：重新探测一次（标记可能被重渲染冲掉），聚焦后再填
   if (Resolve-ComposerTarget $Session) {
     try { Invoke-WB "click" @{ selector = $compSel } $Session | Out-Null } catch {}
     Start-Sleep -Milliseconds 800
-    try { $fill = Invoke-WB "fill" @{ selector = $compSel; value = $Question } $Session } catch {}
+    try { $fill = Invoke-WB "fill" @{ selector = $compSel; value = $QuestionText } $Session } catch {}
   }
 }
 if (-not $fill -or -not $fill.success) { Fail 7 "填入问题失败（对话框定位不到，可能是页面改版）" }
+
+if ($PauseBeforeSend -gt 0) {
+  Write-Warning "已填入问题。请在浏览器输入框 Ctrl+V 粘贴图片/附件；$PauseBeforeSend 秒后发送（不会重试）。"
+  Start-Sleep -Seconds $PauseBeforeSend
+}
 
 $sendSel = '[data-cc-send="1"]'
 $sent = $false
@@ -843,7 +1154,7 @@ if (-not $sent) {
     try { $v = Eval-JS '(()=>{const b=document.querySelector("[data-cc-send=\"1\"]");if(b){b.click();return true}return false})()' $Session; $sent = ($v -eq $true -or "$v" -eq "true") } catch {}
   }
 }
-if (-not $sent) { Fail 8 "点发送按钮失败（按钮定位不到，可能是页面改版）" }
+if (-not $sent) { Fail 8 "点发送按钮失败（按钮定位不到，可能是页面改版）。不要盲重试；检查页面后由 agent 决定。" }
 
 Activate-EdgeWindow | Out-Null
 
@@ -887,12 +1198,21 @@ $lastTurnText = $null; $genWaitWarned = $false
 # 不指望靠调 -TimeoutSec 去等长回合（那样只会把请求数一起放大）。
 $maxPolls = 40
 $tStart = Get-Date
+$lastProg = Get-Date
+Write-RoundProgress -Phase "waiting" -Polls 0
 
 while ((Get-Date) -lt $deadline) {
   $iter++
   if ($iter -gt $maxPolls) {
     Write-Warning "已达单轮请求上限（$maxPolls 次）——停止轮询，转入部分获取。这是为了不把账号打成限流"
     break
+  }
+  $elapsedNow = [int]((Get-Date) - $tStart).TotalSeconds
+  if (((Get-Date) - $lastProg).TotalSeconds -ge [Math]::Max(5, $ProgressSec)) {
+    $lastProg = Get-Date
+    $curChars = if ($null -ne $lastPartialLen -and $lastPartialLen -gt 0) { [int]$lastPartialLen } else { 0 }
+    Write-RoundProgress -Phase "waiting" -ElapsedSec $elapsedNow -AnswerChars $curChars -Polls $iter
+    if ($Progress) { [Console]::Error.WriteLine("[progress] waiting ${elapsedNow}s polls=$iter chars=$curChars") }
   }
   # 轮询节奏由 Get-PollDelayMs 统一决定（几何退避 + 搜索/停滞放宽 + 429 优先）。
   $ms = Get-PollDelayMs -Iter $iter -BackoffMs $apiBackoffMs -Searching $searchSeen -StallCount $stallCount
@@ -1052,7 +1372,7 @@ if (-not $answer) {
         Update-DocMarker -Path $DocPath -S $Session -Curl $captured -Rounds 0
       }
     }
-  $hint = if ($convId) { '；会话链接已记录，重跑同一命令即可续聊' } else { '' }
+  $hint = if ($convId) { '；会话链接已记录，但不要自动重发——由 agent 检查后决定' } else { '' }
   # 最后兜底：接口读不到时退回 DOM 文本（已知会缺段，务必告警）
   $domTxt = $null
   try { $domTxt = Get-LastAnswerText $Session } catch {}
@@ -1093,13 +1413,13 @@ $srcNote = if ($answerFromPartial) {
 } elseif ($answerFromDom) {
   "`r`n`r`n> ⚠️ **本段来自 DOM 兜底（接口读取失败），可能不完整** —— 用 tools\verify-docs.ps1 复核"
 } else { "" }
-$entry = "`r`n## Q$round $ts`r`n**Q:** $Question`r`n`r`n**A:**`r`n$answer$srcNote`r`n"
+$entry = "`r`n## Q$round $ts`r`n**Q:** $QuestionText`r`n`r`n**A:**`r`n$answer$srcNote`r`n"
 [System.IO.File]::AppendAllText($DocPath, $entry, (New-Object System.Text.UTF8Encoding($false)))
 Update-DocMarker -Path $DocPath -S $Session -Curl $anchorFinal -Rounds $round
 
 $hist = @()
 if ($state -and $state.convHistory) { $hist = @($state.convHistory) }
-# 锚点发生变化（-ForceNew 或 -Attach 改指）→ 归档旧链接
+# 锚点发生变化（-ForceNew 或 -BindChat 改指）→ 归档旧链接
 if ($state -and $state.convUrl) {
   $oc = Get-CanonicalConvUrl $state.convUrl
   if ($oc -and $oc -ne $anchorFinal -and $hist -notcontains $oc) { $hist += $oc }
@@ -1108,9 +1428,15 @@ Write-DiscussState $Session (@{
   session = $Session; convUrl = $anchorFinal; convHistory = $hist; docPath = $DocPath
   title = $Title; groupTitle = $GroupTitle; rounds = $round
   intensityAck = $(if ($script:IntensityAcked) { $script:IntensityAcked } elseif ($state -and $state.intensityAck) { $state.intensityAck } else { $null })
+  scopeConfirmedAt = $(if ($ScopeConfirmed) { (Get-Date).ToString("s") } elseif ($SkipScopeConfirm) { "skipped" } elseif ($state -and $state.scopeConfirmedAt) { [string]$state.scopeConfirmedAt } else { $null })
   createdAt = $(if ($state -and $state.createdAt) { $state.createdAt } else { (Get-Date).ToString("s") })
   updatedAt = (Get-Date).ToString("s")
 })
+if ($creating -and (Test-Path $pendingPath)) {
+  Remove-Item $pendingPath -Force -ErrorAction SilentlyContinue
+  Write-Warning "已清除 pending（本轮新建已确认完成）"
+}
+Write-RoundProgress -Phase "done" -AnswerChars $answer.Length -Polls $iter
 
 Write-Warning "Q&A 已追加: $DocPath (Q$round) | 会话: $anchorFinal"
 Release-Lock

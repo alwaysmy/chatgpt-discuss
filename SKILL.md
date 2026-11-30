@@ -1,9 +1,9 @@
 ---
 name: chatgpt-discuss
 description: |
-  通过真实浏览器（Edge + Kimi WebBridge daemon）用用户的 ChatGPT 登录态与网页版 GPT（GPT-5.6 Luna，免费无限文本聊天）进行**多轮讨论**，每轮 Q&A 自动追加到同一个 Markdown 文档并带回对话。触发词：用GPT讨论、问一下GPT、和ChatGPT聊聊、帮我问GPT、问问GPT的意见、和网页版ChatGPT交互、继续问GPT、追问GPT。
+  通过真实浏览器（Edge + Kimi WebBridge daemon）用用户的 ChatGPT 登录态与网页版 GPT 进行**多轮讨论**，每轮 Q&A 自动追加到同一个 Markdown 文档并带回对话。支持结构化提问（背景/资料代码/问题/期望回答）、首轮契约确认、代码与 Verilog 设计提问、手动贴图提问、后台进度与网络预检。触发词：用GPT讨论、问一下GPT、和ChatGPT聊聊、帮我问GPT、问问GPT的意见、和网页版ChatGPT交互、继续问GPT、追问GPT、让GPT评审设计。
 metadata:
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 # ChatGPT 讨论（chatgpt-discuss）
@@ -26,7 +26,9 @@ metadata:
 2. **串行**：同一 session 不得并发（脚本有锁，并发会被 `exit 12` 拒绝）。
 3. **回报内容** = 回答全文 + 退出码 + 会话链接；退出码按「退出码表」处理，不要换 session 名绕开。
 
-**例外**：`-Status` / `-ListChats` 这类只读、不碰浏览器、秒回的命令，前台直接跑即可。
+**例外**：`-Status` 只读本地状态、不碰浏览器、秒回，前台直接跑即可。
+`-ListChats` 虽然不提问、不改文档，但会连接 daemon、激活或打开浏览标签，并可能等待页面就绪；
+不要把它当作“不碰浏览器、秒回”的命令。
 
 ---
 
@@ -63,19 +65,37 @@ metadata:
 ① 先查现状：      pwsh -File <skill>\scripts\ask-gpt.ps1 -Status
 ② 已有该话题 →    续聊：不带 -New，带上原 -Session 与 -DocPath
 ③ 确实是新话题 →  新建：-New（脚本会捕获新链接并记录）
-④ 要接管"已存在的某条对话"（你手动开的 / 历史上被撕碎的）→ 用 -ListChats 找 → 用 -Attach 挂回来
+④ 要接管"已存在的某条对话"（你手动开的 / 历史上被撕碎的）→ 用 -ListChats 找 → 用 -BindChat 挂回来
 ```
 
 **判断"是不是新话题"的标准**：同一个讨论线（同一份文档、同一批上下文）→ 是同一个话题。只是"换个问法/再深入一点"→ 仍然是同一个话题 → **继续追问，不要 -New**。
+
+### 首轮：先和用户确认一次"讨论契约"
+
+**新建讨论（`-New`）且确实要发问时，脚本会先拦下（`exit 17`）**，要求你把这四项跟用户核对一遍：
+
+1. **背景**：系统/项目是什么、目标是什么、硬约束（平台/版本/延迟/成本/合规）
+2. **目标**：这一轮要做的决策或产出
+3. **资料与代码清单**：哪些文件/模块/函数要进上下文（Verilog 还要列模块层次、端口、时钟/复位、连线关系）
+4. **期望输出**：方案 / 对比 / 代码骨架 / 评审；明确**不要**什么
+
+**只在首轮确认一次**，确认后加 `-ScopeConfirmed` 重跑同一条命令；之后续聊不会再要求。
+一句话事实问答可以加 `-SkipScopeConfirm` 跳过（会被记成 `scope=skip`，`-Status` 可见）。
+用户中途改了范围 → 那是新讨论，走 `-New` + 重新确认，不要在旧线程里硬塞。
+
+> 目的：避免开局就跑偏——一个上下文给错的讨论，后面每一轮都在错误前提上累积。
 
 ### 首轮（新话题）
 
 ```powershell
 pwsh -File "$env:USERPROFILE\.agents\skills\chatgpt-discuss\scripts\ask-gpt.ps1" `
   -Question "你的问题（支持中文）" `
+  -Background "项目/系统、目标、硬约束" `
+  -ContextFile "D:\...\src\core.c" `
+  -Expect "先给结论，再给取舍与风险" `
   -Session "任务slug" `
   -Title "讨论标题" `
-  -New `
+  -New -ScopeConfirmed `
   -DocPath "D:\MyProjects\...\docs\gpt_qa\<slug>.md"
 ```
 
@@ -93,19 +113,19 @@ pwsh -File "$env:USERPROFILE\.agents\skills\chatgpt-discuss\scripts\ask-gpt.ps1"
 脚本会：读锚点 → 在**原会话**里追问 → 追加 `## Q<n>` 到**同一份文档** → stdout 只输出回答全文。
 `-DocPath` 不传也行（会复用 state 里记录的文档），但**显式传更稳**。
 
-### 接管"已存在的对话"（-ListChats / -Attach）
+### 接管"已存在的对话"（-ListChats / -BindChat）
 
 历史上被撕碎的那些对话（同一话题开出多条、或你在网页里手动开的），**不用重开，直接挂回来**：
 
 ```powershell
-# ① 列出账号里的会议（只读，不提问、不改文档）
+# ① 列出账号里的会话（只读，不提问、不改文档）
 pwsh -File ...\ask-gpt.ps1 -ListChats -Limit 30
 #    输出：标题 / 更新时间 / 会话 id /（若已锚定）← 已锚定: <session>
 
 # ② 挂到某个讨论（三选一：标题关键字 / 完整链接 / 裸 id）
-pwsh -File ...\ask-gpt.ps1 -Attach "RK3399读取优化建议" -Session rigol-perf
-pwsh -File ...\ask-gpt.ps1 -Attach https://chatgpt.com/c/<uuid> -Session rigol-perf
-pwsh -File ...\ask-gpt.ps1 -Attach <uuid> -Session rigol-perf
+pwsh -File ...\ask-gpt.ps1 -BindChat "RK3399读取优化建议" -Session rigol-perf
+pwsh -File ...\ask-gpt.ps1 -BindChat https://chatgpt.com/c/<uuid> -Session rigol-perf
+pwsh -File ...\ask-gpt.ps1 -BindChat <uuid> -Session rigol-perf
 ```
 
 - **不带 `-Question` = 只绑定**：写好 state 与文档标记后退出（stdout 输出该会话链接）
@@ -136,6 +156,85 @@ pwsh -File ...\ask-gpt.ps1 -Attach <uuid> -Session rigol-perf
 | **并发调用 / 超时后重发** | 会双开并互相写坏同一对话。脚本有锁（`exit 12`），别绕。 |
 | **手写文档头 / 手改文档里的 `conv=` 标记** | 会破坏锚点，导致下一轮认不出原对话。 |
 | **绕过脚本手工 curl webbridge 做多轮** | 手工路径**没有状态**，必然开新对话。脚本坏了就报错，不要自己发明流程。 |
+| **看到 7/8/9/16/18 就原样重跑** | 这几个码说明"状态未知"（问题可能已发出、回答可能已出来）。先核对再决定，见「失败处理」。 |
+
+---
+
+## 结构化提问（默认形态，别只丢一句问题）
+
+网页端的上下文窗口是有限的，而"问得含糊"比"问得多"更浪费额度。默认按四段来问：
+
+| 段 | 参数 | 写什么 |
+|---|---|---|
+| 背景 | `-Background` | 系统/项目是什么、目标、硬约束（平台/版本/延迟/成本/合规） |
+| 相关资料 / 代码 | `-Context`（短片段）/ `-ContextFile`（文件内联） | 只放**跟这个问题直接相关**的代码或数据 |
+| 问题 | `-Question` | 要它回答的那件事，一句话说清 |
+| 期望的回答 | `-Expect` | 方案 / 对比 / 骨架 / 评审；不要什么 |
+
+组装后的形态固定为 `## 背景` → `## 相关资料 / 代码` → `## 问题` → `## 期望的回答`。
+**发问前用 `-DryRun` 看一遍**组装结果（不碰浏览器、不耗额度）。
+
+### 代码类：按两档粒度给，别"只丢半截函数"
+
+| 场景 | 给什么 |
+|---|---|
+| **单个功能设计** | 一个完整函数，或几个相关完整函数 + 代码架构说明（调用关系、数据流）。**不要**把无关的解耦模块一起塞进来 |
+| **系统设计 / 关键问题不确定** | 考虑**上传相关文件**（网页端附件），让 GPT 自己读完整上下文，而不是你截取片段 |
+
+判据是"读的人能不能独立判断"：一个缺了前置定义的函数，GPT 只能猜；
+而把整个仓库贴进去，关键信息被淹没。**宁少而完整，不要多而残缺。**
+
+### Verilog / 硬件描述类
+
+除了代码本身，**必须**在背景或资料段里说明：
+
+- 模块层次（谁例化谁）、每个模块的职责
+- 端口清单与方向、位宽、时钟域与复位策略（同步/异步、极性）
+- **连线关系**：关键信号从哪来到哪去，跨时钟域的地方怎么处理
+- 时序/面积/功耗约束里哪些是硬的
+
+只贴 `.v` 正文而不说连线，回答基本都是错的——GPT 会把信号按名字猜。
+
+### 带图提问（截图 / 波形 / 版图）
+
+脚本**不能**替你把图片放进对话框（浏览器扩展拒绝 `DOM.setFileInputFiles`，合成拖放也不被接受）。
+可行流程是"脚本填字 → 你贴图 → 脚本发送"：
+
+```powershell
+pwsh -File ...\ask-gpt.ps1 -Question "..." -Session x -PauseBeforeSend 25
+```
+
+填入问题后暂停 25 秒，这段时间你在浏览器里 `Ctrl+V` 粘贴截图，超时后脚本自动点发送。
+暂停期间窗口会被提到前台，方便你直接操作。
+
+---
+
+## 网络预检（每轮自动，ChatGPT 不要求 TUN）
+
+每轮发问前脚本会做一次可达性检查：**先直连**（`curl --noproxy '*'`），**再系统代理**
+（读 `HKCU:\...\Internet Settings`），任一拿到 2xx 且页面确实是 ChatGPT 就放行。
+
+- ChatGPT **不需要** TUN 模式；有系统代理（Clash/其他）或能直连都行
+- 失败 → `exit 16`，**不发问**。报错里会列出每种尝试的具体失败原因
+- 单独体检：`ask-gpt.ps1 -CheckNet`（只读、不碰浏览器，通过 `0` / 失败 `16`）
+- 已知网络正常、想省这一两秒：`-SkipNetworkCheck`
+
+---
+
+## 后台执行与进度
+
+单轮可能跑几分钟。在支持后台任务的 harness 里，把调用丢后台，然后靠 `-Status` 看进度：
+
+```powershell
+# 后台跑，每 20 秒写一次心跳
+pwsh -File ...\ask-gpt.ps1 -Question "..." -Session x -Progress -ProgressSec 20
+# 另开一条看进度（只读本地文件，秒回）
+pwsh -File ...\ask-gpt.ps1 -Status
+```
+
+`-Status` 对正在跑的一轮会显示 `LIVE <phase> 已等 mm:ss | 回答 N 字符 | polls=K`，
+失败的一轮显示 `LAST ERROR: ...`，未确认的新建显示 `PENDING`。
+判断"是不是卡住了"看 `polls` 有没有涨、`回答 N 字符` 有没有涨——不要靠反复调用去探。
 
 ---
 
@@ -143,22 +242,37 @@ pwsh -File ...\ask-gpt.ps1 -Attach <uuid> -Session rigol-perf
 
 | 参数 | 说明 |
 |---|---|
-| `-Question` | 问题正文（必填，除非 `-Status`） |
+| `-Question` | 问题正文（必填，除非使用 `-Status` / `-ListChats` / `-BindChat` / `-CloseExtras` / `-CheckNet` / `-ClearPending`） |
+| `-Background` | 结构化提问的「背景」段：系统/项目、目标、硬约束 |
+| `-Context` | 结构化提问的「相关资料」段：直接写进提示词的短片段 |
+| `-ContextFile` | 把文件内容按语言围栏**内联**进提示词（可多次/数组）。不存在的文件 → `exit 13` |
+| `-Expect` | 「期望的回答」段（留空用默认的架构/知识型模板） |
+| `-MaxContextChars` | 组装后的提问总长度上限（默认不限制；超了 `exit 13`） |
+| `-DryRun` | 只打印组装好的提问全文，不碰浏览器、不建 pending、不耗额度 |
+| `-ScopeConfirmed` | 首轮契约已与用户确认（越过 `exit 17` 闸门） |
+| `-SkipScopeConfirm` | 一句话事实问答，跳过契约确认（记成 `scope=skip`） |
+| `-PauseBeforeSend` | 填入问题后暂停 N 秒再发（留给你手动粘贴截图，见「带图提问」） |
+| `-Progress` / `-ProgressSec` | 后台跑时每 N 秒（默认 20）写一次心跳，`-Status` 显示 `LIVE` |
+| `-CheckNet` | 只做网络可达性预检（直连或系统代理访问 chatgpt.com），通过 `0` / 失败 `16`。不碰浏览器 |
+| `-SkipNetworkCheck` | 跳过每轮的网络预检 |
+| `-ClearPending` | 清除"上次新建会话未确认"标记（配合 `-Session`；不带 `-Question` 时只清理并退出） |
 | `-Session` | 讨论 slug。不传时：有 `-DocPath` 就从文档名推导；否则复用当前工作区**最近用过**的讨论 |
 | `-DocPath` | Q&A 文档。不传时优先复用 state 里记录的（跨天不拆文件） |
 | `-Title` | 文档标题（仅首轮写入；之后从 state 粘住，别改） |
 | `-New` | 声明"新讨论"。已有锚点时会被拒绝（`exit 10`） |
 | `-ForceNew` | 确认放弃原线程、开新的（旧链接归档进 `convHistory`） |
-| `-Status` | 只读列出所有讨论（session / 轮数 / 会话链接 / 文档），不碰浏览器 |
+| `-Status` | 只读列出所有讨论（session / 轮数 / 会话链接 / 文档 / 契约状态 / LIVE 进度 / PENDING），不碰浏览器 |
 | `-CloseExtras` | 清理该 session 内不属于本讨论的 chatgpt 标签（清理历史残留用） |
-| `-ConfirmIntensity` | 确认当前思考强度。`即时`/`Pro` 档会被拦下提醒（exit 15），加此参数表示用户已确认继续；本会话记住该档位，同档位后续不再拦 |
+| `-ConfirmIntensity` | 确认当前思考强度。菜单型页面的`即时`/`Pro` 档会被拦下提醒（exit 15），加此参数表示用户已确认继续；本会话记住该档位，同档位后续不再拦 |
 | `-ConvUrl` | 显式指定要锚定的已有会话（接管/恢复用） |
 | `-ListChats` | **只读**列出 ChatGPT 账号里的会话（标题 / id / 更新时间 / 本地锚定情况）。不提问、不改文档 |
-| `-Attach` | 把**已存在的会话**挂到当前讨论：标题关键字（模糊）、完整链接、或裸 id 都行。不带 `-Question` 时只绑定 |
+| `-BindChat` | 把**已存在的会话**挂到当前讨论：标题关键字（模糊）、完整链接、或裸 id 都行。不带 `-Question` 时只绑定 |
 | `-Limit` | `-ListChats` 显示条数，默认 30 |
 | `-Daemon` | daemon 地址。**留空即自动探测**（读 `~/.kimi-webbridge/daemon.addr` → 退回 10086） |
 | `-TimeoutSec` | 单轮生成超时，默认 360 |
 | `-MaxRecover` | 单轮内用会话 URL 重开标签的最大次数，默认 2 |
+| `-GroupTitle` | 浏览器标签组显示名（仅建组时生效） |
+| `-NoDedupe` | 保留参数（当前仅影响提示行为），一般不需要 |
 
 > **接管 v1 老文档**：v1 写的文档没有 `chatgpt-discuss` 标记，但只要正文头部有 `chatgpt.com/c/<uuid>` 链接，
 > 脚本会**自动认领为锚点**（报 `锚点来自文档(旧格式链接)`）——老讨论可以直接续聊，不必新开。
@@ -174,15 +288,37 @@ pwsh -File ...\ask-gpt.ps1 -Attach <uuid> -Session rigol-perf
 | 5 | 页面未就绪（登录墙/验证码/改版） | 提示用户手动在 Edge 里处理 |
 | 6 | 有锚点但拿不到也开不出标签 | **不要 `-New`**。先用 `-Status` 看链接，确认 Edge 能打开该链接 |
 | 7 | 填入问题失败 | 页面可能改版，看 `snapshot` 找输入框 |
-| 8 | 发送失败 | 用 `snapshot` 找发送按钮 |
-| 9 | 生成超时且无回答；或取到的回答被判定为**上一轮的旧回答**（见下） | 会话链接已记录，**重跑同一条命令**即可续聊；若是"旧回答"这一支，提问**已经发出**，先核对会话再决定 |
+| 8 | 发送失败（发送后未核实到新提问） | 用 `snapshot` 找发送按钮；**先核对会话里是否其实已发出**，再决定是否重跑 |
+| 9 | 生成超时且无回答；或取到的回答被判定为**上一轮的旧回答**（见下） | 会话链接已记录。若是"旧回答"这一支，提问**已经发出**，先核对会话再决定 |
 | 10 | 已有讨论线程，拒绝新建 | 去掉 `-New` 重跑；确实要新线程才加 `-ForceNew` |
 | 11 | 发送前校验：当前页面不是锚定会话 | 标签被手动导航走了。不要 `-New`，用 `-ConvUrl` 指回原链接 |
 | 12 | 同一 session 已有进程在跑 | 等它跑完，**不要**并发/不要换 session 名绕开 |
 | 13 | 参数/文档冲突 | 按报错信息修正参数 |
 | 14 | 登录态与会话种类不匹配（锚定 `/c/` 登录会话，但当前未登录） | 先在 Edge 登录 ChatGPT 再重试；或 `-New` 开一条匿名讨论（易失） |
-| 15 | 思考强度处于极端档（即时/Pro）且未确认 | 难问题用「即时」效果差、简单问题用「Pro」浪费。确认继续就重跑并加 `-ConfirmIntensity`（本会话记住该档位）；要换档用 `tools\set-intelligence.ps1 -Thinking <档位>` |
-| 16 | 续聊模式下**读不到发送前的会话基线**（后端限流 429 / 标签异常） | 本次**没有发问**（见下）。稍后重跑**同一条**命令即可 |
+| 15 | 思考强度处于极端档（即时/Pro）且未确认（**仅菜单型 UI**；开关型页面不触发） | 难问题用「即时」效果差、简单问题用「Pro」浪费。确认继续就重跑并加 `-ConfirmIntensity`（本会话记住该档位）；要换档用 `tools\set-intelligence.ps1 -Thinking <档位>` |
+| 16 | 网络预检失败；或续聊模式下**读不到发送前的会话基线**（后端限流 429 / 标签异常） | 两种都**没有发问**。网络问题先修网络（ChatGPT 不要求 TUN，直连或系统代理任一可用即可）；基线问题稍后重跑**同一条**命令 |
+| 17 | 新建讨论前未确认「讨论契约」 | 按报错里的四项跟用户确认一次，然后加 `-ScopeConfirmed` 重跑；一句话事实问答可加 `-SkipScopeConfirm` |
+| 18 | 上一次"新建会话"没有确认完成（pending 标记还在） | **脚本不会自动再建一个新会话。** 先看浏览器里是否已有本次问题/回答：已答 → 收结果 + `-ClearPending`；未发 → 确认后 `-ClearPending` 再跑；放弃旧线程 → `-ForceNew` |
+
+### 失败处理：脚本不自动重试，判断权在 agent
+
+脚本是工具，只负责"执行一轮"和"把失败说清楚"。它**不会**自动刷新页面、重填问题、重发、
+或开新会话——这些判断需要看浏览器实际状态（问题到底发出去没有、回答是不是已经出来了），
+脚本看不到全貌，盲目重试只会制造重复会话和限流。
+
+所以：**7 / 8 / 9 / 16 / 18 一律交回 agent**。agent 的动作顺序是
+① 看 `-Status`（含 `LIVE` / `PENDING`）→ ② 必要时用 `-BindChat`/`-ConvUrl` 或直接看会话页核对
+→ ③ 再决定是重跑同一条命令、还是收结果、还是让用户介入。
+
+唯一可以放心自动重跑的只有 `3`（daemon 没起来，起来就好）。
+
+### 为什么"新建会话"要挂一个 pending 标记
+
+新建会话是**不可逆**的：一旦发出去，就多了一条会话记录。旧实现失败后重跑会再开一条，
+于是同一话题散成好几条（历史上真实发生过）。
+
+现在新建前写 `<session>.pending.json`，整轮确认完成才清掉。中途失败 → 下次跑同一条命令会被
+`exit 18` 拦下，强制 agent 先去看浏览器里到底发生了什么。`-Status` 的 `PENDING` 行就是这个标记。
 
 ### 为什么要为"读不到基线"专门设一个退出码（2026-09-23）
 
@@ -255,25 +391,45 @@ pwsh -File ...\ask-gpt.ps1 -Attach <uuid> -Session rigol-perf
 
 ---
 
-## 模型与思考强度（登录态）
+## 模型与思考强度（登录态；两代 UI 并存）
 
-登录态下 composer 里有「模型+思考强度」合并菜单（匿名会话没有）。**思考强度是滑块**，档位（实测 2026-09-20）：
+ChatGPT 网页端换过控件，脚本**按实际探测结果**走，不假设是哪一代（`set-intelligence.ps1` 会先探测再动手）：
 
-`0=即时 · 1=中 · 2=高 · 3=极高 · 4=Pro`
+| 形态 | 何时见到 | composer 里是什么 | 能调什么 |
+|---|---|---|---|
+| **开关型**（2026-11） | 免费版 / 新版页面 | 一个「思考」按钮，状态在 `aria-pressed` | **只有 开 / 关**；**没有模型选择器** |
+| **菜单型**（2026-09） | 付费版旧页面 | 「模型+强度」合并菜单：模型 `menuitemradio` + 强度 `slider` | 档位 `0=即时 · 1=中 · 2=高 · 3=极高 · 4=Pro` + 模型 |
 
-**提问前脚本自动检查强度**：处于「即时」或「Pro」这两个极端档时拦下提醒（exit 15）——即时档不深思、难问题容易答浅；Pro 档成本高、简单问题浪费。确认继续就加 `-ConfirmIntensity`（本会话记住，同档位不再提醒）。
+**先探测再动手**：`set-intelligence.ps1 -List` 会打印当前是哪一代、当前状态、以及后端
+`/backend-api/models` 返回的可用模型清单（**清单不等于能切换**——开关型页面没有选择器）。
+
+**提问前脚本自动检查强度**（仅菜单型）：处于「即时」或「Pro」这两个极端档时拦下提醒（exit 15）——
+即时档不深思、难问题容易答浅；Pro 档成本高、简单问题浪费。确认继续就加 `-ConfirmIntensity`
+（本会话记住，同档位不再提醒）。开关型页面只有开/关，不触发这个检查。
 
 **调整工具**：`tools\set-intelligence.ps1`（只改设置、不发消息、不耗对话额度）
 
 ```powershell
-pwsh -File tools\set-intelligence.ps1                 # 只读显示当前
-pwsh -File tools\set-intelligence.ps1 -Thinking 中    # 调思考强度（档位名或 0-4）
-pwsh -File tools\set-intelligence.ps1 -Model 5.6      # 换模型（部分匹配）
+pwsh -File tools\set-intelligence.ps1                    # 只读显示当前
+pwsh -File tools\set-intelligence.ps1 -List              # 形态 + 当前状态 + 可用模型
+pwsh -File tools\set-intelligence.ps1 -List -Json        # 同上，JSON（给 agent 解析）
+pwsh -File tools\set-intelligence.ps1 -Thinking 开       # 开关型：打开思考
+pwsh -File tools\set-intelligence.ps1 -Thinking 中       # 菜单型：调档位（档位名或 0-4）
+pwsh -File tools\set-intelligence.ps1 -Model 5.6         # 菜单型：换模型（部分匹配）
+pwsh -File tools\set-intelligence.ps1 -ChatSession rigol-perf -Thinking 开
 ```
 
-**使用约定**：**只在用户明确要求时才调整**——脚本与 AI 都不自作主张切换模型/强度；提问前的检查是"提醒"，不是"自动改"。让 AI 自主按问题难度选强度是后续方向，当前不做。
+- `-List` **不改任何设置**（开关型直接读 `aria-pressed`；菜单型短暂打开菜单读完就关）。
+- 用错形态的参数会明确报错（`exit 7`）并告诉你该用什么，例如在开关型页面传 `-Thinking 极高`：
+  > 当前页面是开关型 UI（只有 思考 开/关），没有「极高」这个强度档位。
+- `-ChatSession <slug>` / `-ConvUrl <链接>` 让设置在**那条讨论的标签页**上生效，
+  不会另开一个根页面（这是"反复开好几个页面"的来源）。不传则复用 session 里已有的 ChatGPT 标签。
+- `-WbSession` 是 webbridge session 名（默认 `cc-probe`），和 `ask-gpt.ps1 -Session` 是两回事。
 
-**默认约定**：模型用「最新」（自动跟进当前旗舰，省心）；思考强度用「中」（平衡点）。「即时」与「Pro」是极端档，提问前会被拦下提醒（exit 15）。
+**使用约定**：**只在用户明确要求时才调整**——脚本与 AI 都不自作主张切换模型/强度；提问前的检查是"提醒"，不是"自动改"。
+
+**默认约定**：不主动改设置，用页面当前状态。要省时间就把思考关掉（开关型）或用「中」（菜单型）；
+难问题再打开思考 / 用「极高」。
 
 ---
 
@@ -282,7 +438,7 @@ pwsh -File tools\set-intelligence.ps1 -Model 5.6      # 换模型（部分匹配
 | 入口 | 作用 | 碰浏览器 | 耗对话额度 |
 |---|---|---|---|
 | `scripts/ask-gpt.ps1` | 提问 / 续聊 / 管理讨论（**主入口**） | 是 | 发问才耗 |
-| `tools/set-intelligence.ps1` | 调整模型与思考强度（仅登录态） | 是 | 否（只改设置） |
+| `tools/set-intelligence.ps1` | 查看/调整模型与思考强度（仅登录态）；`-List` 只读枚举 | 是 | 否（只改设置） |
 | `tools/verify-docs.ps1` | 文档体检：比对文档与接口正文、找残缺 | 是 | 否（只读） |
 | `tools/selftest.ps1` | 改脚本后的自检（lint + 离线行为回归） | 否 | 否 |
 | `tools/lint.ps1` | AST 级静态检查（识别 dot-source 引入的函数） | 否 | 否 |
@@ -343,7 +499,7 @@ pwsh -File tools\set-intelligence.ps1 -Model 5.6      # 换模型（部分匹配
 - 同一话题所有轮次自动追加到同一份文档（`## Q<n>` 递增）
 - 文档头由脚本写（标题 + `chatgpt-discuss` 注释 + 链接行），**AI 不要手写**
 - 用户明确要求关闭时调用 `close_session`；**不主动关闭**
-- 模型：不切换，用 ChatGPT 当前默认（Luna）
+- 模型与思考强度：脚本不自动切换；需要改时用 `tools\set-intelligence.ps1`（先 `-List` 看可选）
 
 ## 文档格式（脚本自动生成）
 
@@ -360,29 +516,13 @@ pwsh -File tools\set-intelligence.ps1 -Model 5.6      # 换模型（部分匹配
 <GPT 回答全文>
 ```
 
-## 手工兜底（**仅在脚本彻底不可用时**，且必须带锚点）
+## 手工兜底（已删除，见 kimi-webbridge）
 
-Windows 下中文必须走文件体（shell 内联会损坏非 ASCII）。手工路径**没有状态管理**，
-所以每一条 navigate 都必须使用**已记录的会话链接**，**绝对不要** navigate 到 `https://chatgpt.com/` 根路径（那是"新对话"）：
+原「手工兜底」六步 webbridge 原生命令流程与「硬约束」第 1 条（**不要自己发明流程**）冲突，
+且裸协议在 `kimi-webbridge` skill 里有完整版。脚本彻底不可用时：
 
-```powershell
-# 0) 先拿锚点（二选一）
-pwsh -File <skill>\scripts\ask-gpt.ps1 -Status              # 从 state 读
-Select-String -Path <文档> -Pattern 'chatgpt-discuss: .*conv=(\S+)'   # 从文档头读
-# 1) 健康检查
-curl.exe -s --noproxy "*" http://127.0.0.1:10086/status
-# 2) 回到原会话（用上面拿到的链接；group_title 用原值）
-#    {"action":"navigate","args":{"url":"https://chatgpt.com/c/<uuid>","newTab":true},"session":"<session>"}
-# 3) 定位对话框：**不要写死 #prompt-textarea**（未登录/新版页面没有它，见「限制」）。先探测：
-#    evaluate "(()=>{const v=e=>{try{const r=e.getBoundingClientRect();return r.width>0&&r.height>0}catch(_){return false}};for(const s of ['#prompt-textarea','form [contenteditable=\"true\"]','form textarea','textarea']){const e=document.querySelector(s);if(e&&v(e))return s}return ''})()"
-#    再用它返回的选择器 fill: {"action":"fill","args":{"selector":"<探测结果>","value":"<问题>"},"session":"<session>"}
-# 4) 发送: {"action":"click","args":{"selector":"button[aria-label*=\"发送\"]"},"session":"<session>"}
-#    （未登录/新版页面没有 button[data-testid="send-button"]；中文界面用「发送」，英文界面换 Send）
-# 5) 等完成: 轮询 evaluate "!!document.querySelector('button[data-testid=\"stop-button\"]')" 直到 false
-# 6) 取答:   evaluate "[...document.querySelectorAll('[data-message-author-role=\"assistant\"]')].pop()?.innerText"
-```
-
-做完后请**手工补文档与 state**，否则下一轮还会丢锚点。
+1. 先 `ask-gpt.ps1 -Status` 拿锚点（会话链接），把失败原样报给用户；
+2. 需要临时浏览器操作时加载 `kimi-webbridge`，按它的工具协议做，不要在本 skill 里重写流程。
 
 ## 维护：改脚本后**必须**跑自检（不要靠肉眼/AI 自己判断）
 
@@ -405,7 +545,7 @@ pwsh -File "$env:USERPROFILE\.agents\skills\chatgpt-discuss\tools\lint.ps1" -Pat
 | E4 | `Write-Error` 后跟 `exit` | exit 不可达，**所有退出码都变成 1**（历史上就是这么坏的） |
 | W2 | `$x \| Get-Content` 未写 `-Path` | PS7 下绑不到，异常又被 `catch {}` 吞掉 |
 
-**AI 不要"顺手改脚本"**：优先用现有参数（`-Status` / `-ListChats` / `-Attach` / `-ConvUrl` / `-ForceNew` / `-CloseExtras`）解决问题。
+**AI 不要"顺手改脚本"**：优先用现有参数（`-Status` / `-ListChats` / `-BindChat` / `-ConvUrl` / `-ForceNew` / `-CloseExtras` / `-ClearPending` / `-CheckNet` / `-DryRun`）解决问题。
 确需改代码时，改完**必须**跑 `selftest.ps1` 且 21 项全 PASS 才算完成。
 
 ### 验证纪律：**不要拿"被告的证词"当证据**

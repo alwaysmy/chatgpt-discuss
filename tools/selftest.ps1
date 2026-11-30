@@ -18,6 +18,12 @@
        T4 既无 -Question 也无模式   → 13
        T5 锁被活跃进程持有          → 12
        T6 v1 旧文档链接认领         → 3（但必须报"旧格式链接"）
+       T7 新讨论未确认契约           → 17（给出确认清单）
+       T8 -ScopeConfirmed 越过闸门  → 3
+       T9 上次新建未确认            → 18（且先于 daemon 判定）
+       T10 -ClearPending 清旧标记      → 3（旧标记被本轮新标记替换）
+       T11 -DryRun 组装结构化提问    → 0（不建 pending）
+       T12 -ContextFile 不存在       → 13
   退出码 0 = 全 PASS。
 .EXAMPLE
   pwsh -File selftest.ps1
@@ -27,6 +33,10 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+# 子进程输出按 UTF-8 解码：否则中文 Windows 上 $r.out 是乱码，按中文断言（如"旧格式链接"）
+# 的用例会假失败（实测踩过：脚本行为正确、断言不中）。
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $scriptPath = Join-Path $SkillDir "scripts\ask-gpt.ps1"
 $lintPath   = Join-Path $SkillDir "tools\lint.ps1"
 $badSample  = Join-Path $SkillDir "tools\lint-testdata-bad.ps1"
@@ -274,14 +284,16 @@ try {
   Add-Result "T4 既无 -Question 也无模式 → 13" ($r.code -eq 13) "exit=$($r.code)"
 
   # T5：伪造一个"活跃进程持有"的锁
+  # 必须带 -SkipScopeConfirm：T5 是新讨论，首轮契约闸门（17）在加锁之前，
+  # 不带就会先被 17 拦下，测不到锁。
   $lockPath = Join-Path $tmpState "t5.lock"
   @{ pid = $PID; time = (Get-Date).ToString("o"); session = 't5' } | ConvertTo-Json -Compress |
     ForEach-Object { [System.IO.File]::WriteAllText($lockPath, $_, (New-Object System.Text.UTF8Encoding($false))) }
-  $r = Invoke-Target -TargetArgs (@("-Question", "x", "-Session", "t5", "-DocPath", (Join-Path $tmpDocs "t5.md")) + $deadDaemon) -Env $envMap
+  $r = Invoke-Target -TargetArgs (@("-Question", "x", "-Session", "t5", "-SkipScopeConfirm", "-DocPath", (Join-Path $tmpDocs "t5.md")) + $deadDaemon) -Env $envMap
   Add-Result "T5 锁被活跃进程持有 → 12" ($r.code -eq 12) "exit=$($r.code)"
   Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
 
-  # T6：v1 旧文档（无标记但有 /c/ 链接）
+  # T6：v1 旧文档（无标记但有 /c/ 链接）——已有锚点，不是新讨论，不会触发 17
   $legacyDoc = Join-Path $tmpDocs "legacy.md"
   @(
     "# GPT 讨论：老文档（2026-09-01）"
@@ -293,6 +305,45 @@ try {
   $r = Invoke-Target -TargetArgs (@("-Question", "x", "-Session", "t6", "-DocPath", $legacyDoc) + $deadDaemon) -Env $envMap
   $adopted = $r.out -match '旧格式链接' -and $r.out -match '6aa11111-1111-1111-1111-111111111111'
   Add-Result "T6 v1 旧文档链接被认领" $adopted "exit=$($r.code)"
+
+  # T7：新讨论未确认契约 → 17（必须给出确认清单，且不提"重试"）
+  $r = Invoke-Target -TargetArgs (@("-Question", "x", "-Session", "t7", "-DocPath", (Join-Path $tmpDocs "t7.md")) + $deadDaemon) -Env $envMap
+  $t7ok = $r.code -eq 17 -and $r.out -match 'ScopeConfirmed'
+  Add-Result "T7 首轮未确认契约 → 17" $t7ok "exit=$($r.code)"
+
+  # T8：确认契约后越过闸门（用不可达 daemon 收尾，证明 17 不再是拦路者）
+  $r = Invoke-Target -TargetArgs (@("-Question", "x", "-Session", "t8", "-ScopeConfirmed", "-DocPath", (Join-Path $tmpDocs "t8.md")) + $deadDaemon) -Env $envMap
+  Add-Result "T8 -ScopeConfirmed 越过闸门 → 3" ($r.code -eq 3) "exit=$($r.code)"
+
+  # T9：pending 闸门（上一次新建未确认）→ 18，且必须在碰 daemon 之前就返回
+  $pendPath = Join-Path $tmpState "t9.pending.json"
+  @{ session = 't9'; phase = 'creating'; startedAt = '2026-09-14T00:00:00'; pid = 1 } | ConvertTo-Json -Compress |
+    ForEach-Object { [System.IO.File]::WriteAllText($pendPath, $_, (New-Object System.Text.UTF8Encoding($false))) }
+  $r = Invoke-Target -TargetArgs (@("-Question", "x", "-Session", "t9", "-ScopeConfirmed", "-DocPath", (Join-Path $tmpDocs "t9.md")) + $deadDaemon) -Env $envMap
+  $t9ok = $r.code -eq 18 -and $r.out -match 'pending'
+  Add-Result "T9 上次新建未确认 → 18（先于 daemon）" $t9ok "exit=$($r.code)"
+
+  # T10：-ClearPending 清掉旧标记后不被 18 拦（落到 3 = 已放行到 daemon/网络阶段）。
+  # 注意：放行后本轮会**重新写入** pending（那是"本次新建未确认"的新标记，不是残留），
+  # 所以断言"文件消失"是错的；应断言旧标记已被替换（startedAt 不再是被伪造的那个）。
+  $r = Invoke-Target -TargetArgs (@("-Question", "x", "-Session", "t9", "-ScopeConfirmed", "-ClearPending", "-DocPath", (Join-Path $tmpDocs "t9.md")) + $deadDaemon) -Env $envMap
+  $newPend = $null
+  if (Test-Path $pendPath) { try { $newPend = (Get-Content $pendPath -Raw) | ConvertFrom-Json } catch {} }
+  $t10ok = $r.code -eq 3 -and $newPend -and [string]$newPend.startedAt -ne '2026-09-14T00:00:00'
+  Add-Result "T10 -ClearPending 清旧标记 → 3（并重写本轮标记）" $t10ok "exit=$($r.code) startedAt=$($newPend.startedAt)"
+  Remove-Item $pendPath -Force -ErrorAction SilentlyContinue
+
+  # T11：-DryRun 只输出提问全文，不碰浏览器/不建 pending
+  $ctxFile = Join-Path $tmpDocs "ctx.py"
+  "def add(a, b):`r`n    return a + b" | Set-Content $ctxFile -Encoding UTF8
+  $r = Invoke-Target -TargetArgs (@("-Question", "这个函数有问题吗", "-Session", "t11", "-Background", "累加工具", "-ContextFile", $ctxFile, "-Expect", "只给结论", "-DryRun", "-DocPath", (Join-Path $tmpDocs "t11.md")) + $deadDaemon) -Env $envMap
+  $t11ok = $r.code -eq 0 -and $r.out -match '## 背景' -and $r.out -match '```python' -and $r.out -match '## 期望的回答' -and -not (Test-Path (Join-Path $tmpState "t11.pending.json"))
+  Add-Result "T11 -DryRun 组装结构化提问且不建 pending" $t11ok "exit=$($r.code)"
+
+  # T12：-ContextFile 不存在 → 13
+  $r = Invoke-Target -TargetArgs (@("-Question", "x", "-Session", "t12", "-ContextFile", (Join-Path $tmpDocs "nope.py"), "-DryRun") + $deadDaemon) -Env $envMap
+  Add-Result "T12 -ContextFile 不存在 → 13" ($r.code -eq 13) "exit=$($r.code)"
+
 } finally {
   Pop-Location
   Remove-Item $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue

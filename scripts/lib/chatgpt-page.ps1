@@ -32,8 +32,71 @@ function Get-SessionChatGptTabs {
   return @()
 }
 function Activate-EdgeWindow {
-  # 浏览器进程名未必是 msedge（Chrome / 其它 Chromium 分支）——逐个试，别硬编码一个
-  foreach ($name in @('msedge', 'chrome', 'brave', 'vivaldi')) {
+  # Edge 与 Edge Beta 进程名都是 msedge.exe（Beta 路径 ...\Edge Beta\...）。
+  # 只按进程名 AppActivate 会激活错窗口，所以：
+  #   ① 先看前台窗口是不是 Chromium 且标题含 ChatGPT/GPT（说明我们已经在前台）
+  #   ② 再按 "标题含 ChatGPT/GPT" 找主窗口，用 Win32 前台锁绕过组合拳激活
+  #   ③ 都不行才退回 AppActivate（不带标题匹配，只作为最后兜底）
+  if (-not ("Win32CgptAct" -as [type])) {
+    try {
+      Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class Win32CgptAct {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+}
+"@
+    } catch {}
+  }
+  $chromium = @('msedge', 'chrome', 'brave', 'vivaldi')
+
+  # ① 前台已经是 Chromium 且标题含 ChatGPT/GPT → 无需激活
+  try {
+    $fg = [Win32CgptAct]::GetForegroundWindow()
+    if ($fg -ne [IntPtr]::Zero) {
+      $fgPid = 0
+      [void][Win32CgptAct]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+      if ($fgPid -ne 0) {
+        $fp = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
+        if ($fp -and ($chromium -contains $fp.ProcessName) -and $fp.MainWindowTitle -match 'ChatGPT|GPT') { return $true }
+      }
+    }
+  } catch {}
+
+  # ② 按标题找 ChatGPT/GPT 窗口（覆盖 Edge 与 Edge Beta）
+  $target = $null
+  foreach ($name in $chromium) {
+    foreach ($p in (Get-Process $name -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle })) {
+      if ($p.MainWindowTitle -match 'ChatGPT|GPT') { $target = $p; break }
+    }
+    if ($target) { break }
+  }
+  if ($target) {
+    $h = $target.MainWindowHandle
+    try {
+      if ([Win32CgptAct]::IsIconic($h)) { [void][Win32CgptAct]::ShowWindow($h, 9); Start-Sleep -Milliseconds 400 }
+      $fgPid = 0
+      $fgWnd = [Win32CgptAct]::GetForegroundWindow()
+      $fgTid = [Win32CgptAct]::GetWindowThreadProcessId($fgWnd, [ref]$fgPid)
+      $curTid = [Win32CgptAct]::GetCurrentThreadId()
+      if ($fgTid -ne 0 -and $fgTid -ne $curTid) { [void][Win32CgptAct]::AttachThreadInput($curTid, $fgTid, $true) }
+      [void][Win32CgptAct]::BringWindowToTop($h)
+      [void][Win32CgptAct]::SetForegroundWindow($h)
+      if ($fgTid -ne 0 -and $fgTid -ne $curTid) { [void][Win32CgptAct]::AttachThreadInput($curTid, $fgTid, $false) }
+      Start-Sleep -Milliseconds 350
+      if ([Win32CgptAct]::GetForegroundWindow() -eq $h) { return $true }
+    } catch {}
+  }
+
+  # ③ 最后兜底：按进程名 AppActivate（可能在 Edge/Beta 并存时激活错窗口）
+  foreach ($name in $chromium) {
     try {
       $ws = New-Object -ComObject WScript.Shell
       if ($ws.AppActivate($name)) { Start-Sleep -Milliseconds 500; return $true }
@@ -144,19 +207,24 @@ function Resolve-SendTarget {
   return ''
 }
 function Get-CurrentThinkingName {
-  # 从 composer 按钮文本读当前思考强度档位名（**不开菜单**，零副作用）。
-  # 按钮文本形如 "5.6即时"（模型简写+档位名）。档位名按"先长后短"匹配，
-  # 避免"高"误中"极高"。返回档位名（即时/中/高/极高/Pro），读不到返回空串。
-  # 未登录/匿名会话无此选择器（返回空）。
+  # 从 composer 读当前思考强度（**不开菜单**，零副作用）。返回档位名或开关态：
+  #   菜单型（2026-09 付费版）：按钮文本形如 "5.6即时"（模型简写+档位名），返回 即时/中/高/极高/Pro。
+  #   开关型（2026-11 免费版）：只有一个「思考」按钮，状态在 aria-pressed，返回 "开"/"关"。
+  # 两代都没有（未登录/匿名会话）返回空串——调用方据此跳过强度检查。
+  # 档位名按"先长后短"匹配，避免"高"误中"极高"。
   param([string]$S)
   $js = @'
 (()=>{
   const form=document.querySelector('form.group')||document.querySelector('form');
   if(!form) return '';
+  // 2026-11 开关型
+  const t=[...form.querySelectorAll('button')].find(b=>/^(思考|Thinking)$/i.test((b.textContent||'').trim()));
+  if(t) return t.getAttribute('aria-pressed')==='true' ? '开' : '关';
+  // 2026-09 菜单型
   const b=[...form.querySelectorAll('button[aria-haspopup="menu"]')].find(x=>x.getAttribute('data-testid')!=='composer-plus-btn');
   if(!b) return '';
-  const t=(b.textContent||'').trim();
-  for(const lv of ['即时','极高','Pro','中','高']) { if(t.includes(lv)) return lv; }
+  const txt=(b.textContent||'').trim();
+  for(const lv of ['即时','极高','Pro','中','高']) { if(txt.includes(lv)) return lv; }
   return '';
 })()
 '@
